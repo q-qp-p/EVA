@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mitsu"
-version = "1.4.21"
+version = "1.5.2"
 description = "A chibi red-team framework client for guided and autonomous pentesting"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "ARCANGEL0" }]
 keywords = ["penetration-testing", "red-team", "MCP", "security", "agentic-framework"]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 5 - Production/Stable",
   "Environment :: Console",
   "Intended Audience :: Information Technology",
   "Operating System :: OS Independent",
@@ -29,7 +29,12 @@ dependencies = [
   "pydantic>=2.0",
   "rich>=13.7.0",
   "textual>=1.0.0",
+  "xhtml2pdf>=0.2.28,<0.3",
 ]
+
+[project.optional-dependencies]
+# The LiteLLM provider: Bedrock, Vertex AI, Azure and other providers by provider/model ID.
+litellm = ["litellm>=1.97.0,<1.106.0"]
 
 [project.urls]
 Homepage = "https://github.com/ARCANGEL0/Mitsu"
@@ -72,5 +77,5 @@ packages = [
 "mitsu.workspace" = "workspace"
 
 [tool.setuptools.package-data]
-mitsu = ["assets/pets/*.webp", "version.txt"]
+mitsu = ["assets/pets/*.webp", "assets/example/*.svg", "assets/example/mitsu-cover-art.png", "version.txt"]
 "mitsu.tui" = ["theme.tcss"]

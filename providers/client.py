@@ -19,6 +19,33 @@ class ProviderRequestError(Exception):
     pass
 
 
+def is_transient_provider_error(error: ProviderRequestError) -> bool:
+    message = str(error).casefold()
+    if "provider request failed (429)" in message:
+        return True
+    for status in range(500, 600):
+        if f"provider request failed ({status})" in message:
+            return True
+    return any(
+        marker in message
+        for marker in (
+            "could not reach the provider",
+            "provider stream ended unexpectedly",
+            "provider returned an unreadable streamed response",
+            "claude code request timed out",
+            "api error: 429",
+            "api error: 500",
+            "api error: 502",
+            "api error: 503",
+            "api error: 504",
+            "api error: 529",
+            "rate_limit_error",
+            "overloaded_error",
+            "temporarily unavailable",
+        )
+    )
+
+
 @dataclass(frozen=True)
 class ToolInvocation:
     id: str
@@ -137,17 +164,40 @@ def request_agent_turn(
     tools: list[dict[str, Any]],
     on_event: StreamCallback | None = None,
     cancellation: RequestCancellation | None = None,
+    max_tokens: int | None = None,
 ) -> ProviderTurn:
+    if profile.get("provider_id") == "openai" and profile.get("auth_method") == "codex_cli":
+        raise ProviderRequestError("OpenAI account turns must use the Codex CLI bridge.")
     protocol = profile.get("protocol", "openai")
     base_url = str(profile.get("base_url", "")).rstrip("/")
     model = str(profile.get("model", ""))
     api_key = str(profile.get("api_key", ""))
-    if not base_url or not model:
+    if profile.get("provider_id") == "google" and profile.get("auth_method") == "account":
+        from mitsu.providers.google_cloud import account_profile
+
+        profile = account_profile(profile)
+        base_url = str(profile.get("base_url", "")).rstrip("/")
+        api_key = str(profile.get("api_key", ""))
+    if not model or (not base_url and protocol != "litellm"):
         raise ProviderRequestError("Provider setup is incomplete. Reopen provider setup from the main menu.")
+    auth_method = profile.get("auth_method")
+    if auth_method in {"account", "claude_code"} and str(profile.get("provider_id")) == "anthropic":
+        raise ProviderRequestError("Claude account requests must use the Claude Code bridge.")
+    if auth_method == "account" and str(profile.get("provider_id")) == "openai":
+        raise ProviderRequestError("OpenAI account sign-in has changed. Reconnect using the Codex CLI account option.")
     try:
+        if protocol == "litellm":
+            return _request_litellm_turn(profile, messages, tools, on_event, cancellation)
         if protocol == "anthropic":
             return _request_anthropic_turn(
-                base_url, model, api_key, messages, tools, on_event, cancellation
+                base_url,
+                model,
+                api_key,
+                messages,
+                tools,
+                on_event,
+                cancellation,
+                max_tokens,
             )
         return _request_openai_turn(
             base_url,
@@ -160,6 +210,8 @@ def request_agent_turn(
             profile.get("reasoning_enabled") is True,
             on_event,
             cancellation,
+            max_tokens,
+            str(profile.get("provider_id", "")),
         )
     except ProviderRequestError as error:
         message = _hide_secret(str(error), api_key)
@@ -177,6 +229,8 @@ def _request_openai_turn(
     reasoning_enabled: bool,
     on_event: StreamCallback | None = None,
     cancellation: RequestCancellation | None = None,
+    max_tokens: int | None = None,
+    provider_id: str = "",
 ) -> ProviderTurn:
     endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     headers = {"Content-Type": "application/json"}
@@ -185,19 +239,14 @@ def _request_openai_turn(
     payload: dict[str, Any] = {
         "model": model,
         "messages": _openai_messages(messages),
-        "tools": [
-            {
-                "type": "function",
-                "function": {
-                    "name": tool["name"],
-                    "description": tool["description"],
-                    "parameters": tool["parameters"],
-                },
-            }
-            for tool in tools
-        ],
         "stream": False,
     }
+    if tools:
+        payload["tools"] = _openai_tools(tools)
+        if provider_id == "zai":
+            payload["tool_stream"] = True
+    if max_tokens is not None:
+        payload["max_tokens"] = max(1, int(max_tokens))
     if reasoning_parameter == "reasoning_effort" and reasoning_enabled:
         payload["reasoning_effort"] = reasoning_effort
     elif reasoning_parameter == "reasoning" and reasoning_enabled:
@@ -385,6 +434,15 @@ def _request_openai_stream(
         if not isinstance(decoded, dict):
             raise ProviderRequestError("The provider returned an unexpected response.")
         return _openai_turn_from_response(decoded, on_event)
+    return _read_openai_stream(response, on_event, cancellation)
+
+
+def _read_openai_stream(
+    response: Any,
+    on_event: StreamCallback,
+    cancellation: RequestCancellation | None,
+) -> ProviderTurn | None:
+    """Assemble a turn from Chat Completions stream lines (``data: {chunk}``), emitting text deltas as they arrive."""
     text_parts: list[str] = []
     reply_filter = _ReplyFilter()
     tool_calls: dict[int, dict[str, Any]] = {}
@@ -546,6 +604,7 @@ def _request_anthropic_turn(
     tools: list[dict[str, Any]],
     on_event: StreamCallback | None = None,
     cancellation: RequestCancellation | None = None,
+    max_tokens: int | None = None,
 ) -> ProviderTurn:
     endpoint = f"{base_url}/messages" if base_url.endswith("/v1") else f"{base_url}/v1/messages"
     headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
@@ -553,23 +612,24 @@ def _request_anthropic_turn(
         headers["x-api-key"] = api_key
     system_messages = [str(message["content"]) for message in messages if message.get("role") == "system"]
     conversation = [
-        _anthropic_message(message)
+        dict(_anthropic_message(message))
         for message in messages
         if message.get("role") != "system"
     ]
     payload: dict[str, Any] = {
         "model": model,
-        "max_tokens": 8192,
+        "max_tokens": max(1, int(max_tokens)) if max_tokens is not None else 8192,
         "messages": conversation,
-        "tools": [
+    }
+    if tools:
+        payload["tools"] = [
             {
                 "name": tool["name"],
                 "description": tool["description"],
                 "input_schema": tool["parameters"],
             }
             for tool in tools
-        ],
-    }
+        ]
     if system_messages:
         payload["system"] = "\n\n".join(system_messages)
     if on_event is not None:
@@ -609,11 +669,16 @@ def _anthropic_turn_from_response(
     if text and on_event is not None:
         on_event("delta", {"text": text})
     usage = response.get("usage")
+    stop_reason = str(response.get("stop_reason", "") or "")
+    response_info = {"finish_reason": stop_reason} if stop_reason else {}
+    if stop_reason == "refusal":
+        response_info["refusal"] = True
     return ProviderTurn(
         text,
         {"role": "assistant", "content": normalized_content},
         calls,
         usage if isinstance(usage, dict) else {},
+        response_info,
     )
 
 
@@ -680,6 +745,7 @@ def _request_anthropic_stream(
         return _anthropic_turn_from_response(decoded, on_event)
     blocks: dict[int, dict[str, Any]] = {}
     usage: dict[str, Any] = {}
+    stop_reason = ""
     reply_filter = _ReplyFilter()
     try:
         for raw_line in response:
@@ -729,6 +795,9 @@ def _request_anthropic_stream(
                 delta_usage = event.get("usage")
                 if isinstance(delta_usage, dict):
                     usage.update(delta_usage)
+                delta = event.get("delta")
+                if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str):
+                    stop_reason = delta["stop_reason"]
         if cancellation is not None and cancellation.cancelled():
             return ProviderTurn("", {"role": "assistant", "content": []}, [], usage)
     except (OSError, TimeoutError, ValueError) as error:
@@ -772,6 +841,10 @@ def _request_anthropic_stream(
         {"role": "assistant", "content": normalized_content},
         calls,
         usage,
+        {
+            **({"finish_reason": stop_reason} if stop_reason else {}),
+            **({"refusal": True} if stop_reason == "refusal" else {}),
+        },
     )
 
 
@@ -780,9 +853,32 @@ def send_chat(profile: dict[str, Any], messages: list[dict[str, str]]) -> str:
     base_url = str(profile.get("base_url", "")).rstrip("/")
     model = str(profile.get("model", ""))
     api_key = str(profile.get("api_key", ""))
-    if not base_url or not model:
+    provider_id = str(profile.get("provider_id", ""))
+    if provider_id == "openai" and profile.get("auth_method") == "codex_cli":
+        from mitsu.providers.codex_cli import complete
+
+        return complete(profile, messages)
+    if provider_id == "google" and profile.get("auth_method") == "account":
+        from mitsu.providers.google_cloud import account_profile
+
+        profile = account_profile(profile)
+        base_url = str(profile.get("base_url", "")).rstrip("/")
+        api_key = str(profile.get("api_key", ""))
+    if not model or (not base_url and protocol != "litellm"):
         raise ProviderRequestError("Provider setup is incomplete. Reopen provider setup from the main menu.")
+    auth_method = profile.get("auth_method")
+    if auth_method == "claude_code" and provider_id == "anthropic":
+        from mitsu.providers.claude_code import complete
+
+        return complete(profile, messages)
+    if auth_method == "account" and provider_id == "anthropic":
+        raise ProviderRequestError("Claude account sign-in must use the Claude Code bridge. Reconnect the provider.")
+    if auth_method == "account" and provider_id == "openai":
+        raise ProviderRequestError("OpenAI account sign-in has changed. Reconnect using the Codex CLI account option.")
     try:
+        if protocol == "litellm":
+            turn = _request_litellm_turn(profile, messages, [], None, None)
+            return turn.text
         if protocol == "anthropic":
             return _send_anthropic(base_url, model, api_key, messages)
         return _send_openai_compatible(
@@ -805,6 +901,41 @@ def test_connection(profile: dict[str, Any]) -> str:
     protocol = profile.get("protocol", "openai")
     base_url = str(profile.get("base_url", "")).rstrip("/")
     api_key = str(profile.get("api_key", ""))
+    provider_id = str(profile.get("provider_id", ""))
+    auth_method = profile.get("auth_method")
+    if provider_id == "google" and auth_method == "account":
+        from mitsu.providers.google_cloud import GOOGLE_MODELS, verify
+
+        verify(profile)
+        account_profile = dict(profile)
+        allowed_model_ids = {f"google/{model}" for model in GOOGLE_MODELS}
+        saved_model = profile.get("model")
+        account_profile["model"] = (
+            saved_model if saved_model in allowed_model_ids else f"google/{GOOGLE_MODELS[0]}"
+        )
+        reply = send_chat(account_profile, [{"role": "user", "content": "Reply only with OK."}])
+        if not reply.strip():
+            raise ProviderRequestError("Google accepted the request but returned no model reply.")
+        return "Google Cloud account and Gemini model reply verified."
+    if provider_id == "openai" and auth_method == "codex_cli":
+        from mitsu.providers.codex_cli import test_connection as test_codex_cli
+
+        return test_codex_cli(profile)
+    if auth_method == "claude_code" and provider_id == "anthropic":
+        from mitsu.providers.claude_code import test_connection as test_claude_code
+
+        return test_claude_code(profile)
+    if auth_method == "account" and provider_id == "anthropic":
+        raise ProviderRequestError("Claude account sign-in must use the Claude Code bridge. Reconnect the provider.")
+    if auth_method == "account" and provider_id == "openai":
+        raise ProviderRequestError("OpenAI account sign-in has changed. Reconnect using the Codex CLI account option.")
+    if protocol == "litellm":
+        return _test_litellm(profile)
+    if provider_id in {"zai", "mistral", "google", "vercel_gateway", "ollama_cloud", "fireworks"}:
+        reply = send_chat(profile, [{"role": "user", "content": "Reply only with OK."}])
+        if not reply.strip():
+            raise ProviderRequestError("The provider accepted the request but returned no model reply.")
+        return "Connection succeeded. The model returned a reply."
     if not base_url:
         raise ProviderRequestError("Enter a provider base URL first.")
     if protocol == "anthropic":
@@ -850,6 +981,37 @@ def list_models(profile: dict[str, Any]) -> list[str]:
     base_url = str(profile.get("base_url", "")).rstrip("/")
     api_key = str(profile.get("api_key", ""))
     provider_id = str(profile.get("provider_id", ""))
+    auth_method = profile.get("auth_method")
+    if provider_id == "google":
+        if auth_method == "account":
+            from mitsu.providers.google_cloud import account_profile, GOOGLE_MODELS
+
+            profile.update(account_profile(profile))
+            return [f"google/{model}" for model in GOOGLE_MODELS]
+        from mitsu.providers.google_cloud import GEMINI_API_MODELS
+
+        return list(GEMINI_API_MODELS)
+    if provider_id == "openai" and auth_method == "codex_cli":
+        from mitsu.providers.codex_cli import DEFAULT_MODEL, account_status
+
+        account_status()
+        return [DEFAULT_MODEL]
+    if auth_method == "claude_code" and provider_id == "anthropic":
+        from mitsu.providers.claude_code import CLAUDE_MODELS, account_status
+
+        account_status()
+        return list(CLAUDE_MODELS)
+    if auth_method == "account" and provider_id == "anthropic":
+        raise ProviderRequestError("Claude account sign-in must use the Claude Code bridge. Reconnect the provider.")
+    if auth_method == "account" and provider_id == "openai":
+        raise ProviderRequestError("OpenAI account sign-in has changed. Reconnect using the Codex CLI account option.")
+    if protocol == "litellm":
+        return _list_litellm_models(profile)
+    if provider_id in {"zai", "mistral", "vercel_gateway", "ollama_cloud", "fireworks"}:
+        model = str(profile.get("model", "")).strip()
+        if model:
+            return [model]
+        raise ProviderRequestError("Enter a model ID to use this provider.")
     if not base_url:
         raise ProviderRequestError("Enter a provider base URL first.")
     if provider_id == "cloudflare":
@@ -869,12 +1031,19 @@ def list_models(profile: dict[str, Any]) -> list[str]:
         if api_key:
             headers["x-api-key"] = api_key
         cursor_parameter = "after_id"
+    elif account_auth and provider_id == "openai":
+        endpoint = "https://api.openai.com/v1/models"
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        cursor_parameter = "after"
     else:
         endpoint = f"{base_url}/models"
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         cursor_parameter = "after"
+
+    headers["Cache-Control"] = "no-cache, no-store"
+    headers["Pragma"] = "no-cache"
 
     model_ids: set[str] = set()
     cursor: str | None = None
@@ -916,7 +1085,10 @@ def list_models(profile: dict[str, Any]) -> list[str]:
         if provider_id == "cloudflare" and decoded.get("success") is False:
             message = _response_error_detail(decoded) or "Cloudflare could not list available models."
             raise ProviderRequestError(_hide_secret(message, api_key))
-        if provider_id == "cloudflare":
+        if account_auth and provider_id == "openai":
+            items = decoded.get("models", [])
+            items = [item for item in items if isinstance(item, dict) and item.get("visibility") == "list"]
+        elif provider_id == "cloudflare":
             result = decoded.get("result", [])
             items = result.get("data", result.get("models", [])) if isinstance(result, dict) else result
         else:
@@ -928,7 +1100,9 @@ def list_models(profile: dict[str, Any]) -> list[str]:
             if isinstance(item, str):
                 model_id = item
             elif isinstance(item, dict):
-                model_id = item.get("id") or item.get("name") or item.get("model")
+                model_id = item.get("slug") if account_auth and provider_id == "openai" else (
+                    item.get("id") or item.get("name") or item.get("model")
+                )
             else:
                 model_id = None
             if isinstance(model_id, str) and model_id.strip():
@@ -963,12 +1137,24 @@ def check_reasoning_support(profile: dict[str, Any]) -> str | None:
     protocol = str(profile.get("protocol", "openai"))
     provider_id = str(profile.get("provider_id", ""))
     model = str(profile.get("model", ""))
+    if provider_id == "openai" and profile.get("auth_method") == "codex_cli":
+        return None
     if protocol == "anthropic":
+        return None
+    if protocol == "litellm":
+        supported = _litellm_capability("supports_reasoning", model)
+        if supported is None:
+            return None
+        # LiteLLM maps reasoning_effort onto each provider's own thinking controls.
+        return "reasoning_effort" if supported else "unsupported"
+    if provider_id in {"zai", "mistral", "vercel_gateway", "ollama_cloud", "fireworks"}:
         return None
     if provider_id == "nvidia_nim" and "nemotron-3-ultra" in model.casefold():
         return "nvidia_chat_template"
     base_url = str(profile.get("base_url", "")).rstrip("/")
     api_key = str(profile.get("api_key", ""))
+    if profile.get("auth_method") == "account" and provider_id == "openai":
+        raise ProviderRequestError("Reconnect OpenAI using the Codex CLI account option.")
     if not base_url or not model:
         raise ProviderRequestError("Provider setup is incomplete. Choose a provider and model first.")
     endpoint = f"{base_url}/models"
@@ -1002,7 +1188,7 @@ def check_reasoning_support(profile: dict[str, Any]) -> str | None:
         (
             item for item in items
             if isinstance(item, dict)
-            and str(item.get("id") or item.get("name") or item.get("model") or "") == model
+            and str(item.get("slug") or item.get("id") or item.get("name") or item.get("model") or "") == model
         ),
         None,
     )
@@ -1037,6 +1223,12 @@ def check_image_input_support(profile: dict[str, Any]) -> bool | None:
     base_url = str(profile.get("base_url", "")).rstrip("/")
     model = str(profile.get("model", ""))
     api_key = str(profile.get("api_key", ""))
+    if provider_id == "openai" and profile.get("auth_method") == "codex_cli":
+        return None
+    if profile.get("auth_method") == "account" and provider_id == "openai":
+        raise ProviderRequestError("Reconnect OpenAI using the Codex CLI account option.")
+    if protocol == "litellm":
+        return _litellm_capability("supports_vision", model)
     if not base_url or not model:
         return None
     if provider_id == "cloudflare":
@@ -1094,7 +1286,7 @@ def check_image_input_support(profile: dict[str, Any]) -> bool | None:
         (
             item for item in items
             if isinstance(item, dict)
-            and str(item.get("id") or item.get("name") or item.get("model") or "").casefold()
+            and str(item.get("slug") or item.get("id") or item.get("name") or item.get("model") or "").casefold()
             == model.casefold()
         ),
         None,
@@ -1152,6 +1344,20 @@ def _image_data(path: str) -> tuple[str, str]:
     return media_type, encoded
 
 
+def _openai_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": tool["parameters"],
+            },
+        }
+        for tool in tools
+    ]
+
+
 def _openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     normalized = []
     for message in messages:
@@ -1205,6 +1411,129 @@ def apply_reasoning_default(profile: dict[str, Any]) -> bool:
     return True
 
 
+def _litellm() -> Any:
+    try:
+        import litellm
+    except ImportError as error:
+        raise ProviderRequestError(
+            "The LiteLLM provider needs the LiteLLM SDK: pip install 'mitsu[litellm]'"
+        ) from error
+    litellm.suppress_debug_info = True  # its help banners print to stdout, under the TUI
+    return litellm
+
+
+class _LiteLLMStream:
+    """A LiteLLM completion stream presented as the ``data:`` lines _read_openai_stream reads."""
+
+    def __init__(self, chunks: Any) -> None:
+        self._chunks = chunks
+
+    def __iter__(self):
+        for chunk in self._chunks:
+            data = chunk.model_dump(exclude_none=True) if hasattr(chunk, "model_dump") else chunk
+            yield b"data: " + json.dumps(data, default=str).encode("utf-8")
+        yield b"data: [DONE]"
+
+    def close(self) -> None:
+        close = getattr(self._chunks, "close", None)
+        if callable(close):
+            close()
+
+
+def _litellm_request(profile: dict[str, Any]) -> dict[str, Any]:
+    """Arguments shared by every LiteLLM call: credentials come from each provider's own environment
+    variables unless the profile carries a key, and an endpoint only for self-hosted routes."""
+    request: dict[str, Any] = {"model": str(profile.get("model", "")), "drop_params": True, "timeout": 120}
+    base_url = str(profile.get("base_url", "")).rstrip("/")
+    api_key = str(profile.get("api_key", ""))
+    if base_url:
+        request["api_base"] = base_url
+    if api_key:
+        request["api_key"] = api_key
+    return request
+
+
+def _request_litellm_turn(
+    profile: dict[str, Any],
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    on_event: StreamCallback | None,
+    cancellation: RequestCancellation | None,
+) -> ProviderTurn:
+    litellm = _litellm()
+    request = {**_litellm_request(profile), "messages": _openai_messages(messages)}
+    if tools:
+        request["tools"] = _openai_tools(tools)
+    if profile.get("reasoning_enabled") is True and profile.get("reasoning_parameter") == "reasoning_effort":
+        request["reasoning_effort"] = str(profile.get("reasoning_effort", "medium"))
+    try:
+        if on_event is not None:
+            stream = _LiteLLMStream(
+                litellm.completion(**request, stream=True, stream_options={"include_usage": True})
+            )
+            if cancellation is not None:
+                cancellation.attach(stream)
+            try:
+                streamed = _read_openai_stream(stream, on_event, cancellation)
+            finally:
+                if cancellation is not None:
+                    cancellation.detach(stream)
+            if streamed is not None:
+                return streamed
+        if cancellation is not None and cancellation.cancelled():
+            return ProviderTurn("", {"role": "assistant", "content": ""}, [])
+        response = litellm.completion(**request)
+    except ProviderRequestError:
+        raise
+    except Exception as error:
+        raise ProviderRequestError(f"Provider request failed: {_litellm_error(error)}") from error
+    return _openai_turn_from_response(response.model_dump(), on_event)
+
+
+def _litellm_error(error: Exception) -> str:
+    message = str(getattr(error, "message", "") or error)
+    return message.splitlines()[0][:400] if message else type(error).__name__
+
+
+def _test_litellm(profile: dict[str, Any]) -> str:
+    litellm = _litellm()
+    if not profile.get("model"):
+        return "LiteLLM SDK found. Choose a provider/model to finish the connection check."
+    try:
+        litellm.completion(
+            **_litellm_request(profile), messages=[{"role": "user", "content": "Reply with OK."}], max_tokens=5
+        )
+    except Exception as error:
+        message = f"Provider request failed: {_litellm_error(error)}"
+        raise ProviderRequestError(_hide_secret(message, str(profile.get("api_key", "")))) from error
+    return "Connection succeeded."
+
+
+def _list_litellm_models(profile: dict[str, Any]) -> list[str]:
+    """Models of the providers whose credentials LiteLLM finds in the environment, plus the saved one."""
+    litellm = _litellm()
+    try:
+        models = set(litellm.get_valid_models())
+    except Exception as error:
+        raise ProviderRequestError(f"Could not list LiteLLM models: {_litellm_error(error)}") from error
+    if profile.get("model"):
+        models.add(str(profile["model"]))
+    if not models:
+        raise ProviderRequestError(
+            "LiteLLM found no provider credentials. Set a provider's API key (e.g. ANTHROPIC_API_KEY) "
+            "or enter a provider/model ID."
+        )
+    return sorted(models, key=str.casefold)
+
+
+def _litellm_capability(check: str, model: str) -> bool | None:
+    try:
+        litellm = _litellm()
+        return bool(getattr(litellm, check)(model=model))
+    except Exception:
+        return None
+
+
 def _hide_secret(message: str, secret: str) -> str:
     return message.replace(secret, "[hidden]") if secret else message
 
@@ -1216,6 +1545,9 @@ def _response_error_detail(body: Any) -> str | None:
     if isinstance(error, dict):
         message = error.get("message")
         if isinstance(message, str) and message:
+            error_type = error.get("type") or error.get("code")
+            if error_type and message.casefold() == "error":
+                return f"{error_type}: {message}"
             return message
     elif isinstance(error, str) and error:
         return error
@@ -1273,7 +1605,7 @@ def _send_anthropic(
     if api_key:
         headers["x-api-key"] = api_key
     system_messages = [message["content"] for message in messages if message["role"] == "system"]
-    conversation = [message for message in messages if message["role"] != "system"]
+    conversation = [dict(message) for message in messages if message["role"] != "system"]
     payload = {"model": model, "max_tokens": 2048, "messages": conversation}
     if system_messages:
         payload["system"] = "\n\n".join(system_messages)

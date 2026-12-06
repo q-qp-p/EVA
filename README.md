@@ -47,7 +47,7 @@ Each session keeps its own Intel, including targets, IPs, domains, services, vul
 
 ## At a glance
 
-- **Model providers:** OpenAI, Anthropic, OpenRouter, Ollama, DeepSeek, Moonshot (Kimi), NVIDIA NIM, and Cloudflare Models, plus custom OpenAI- or Anthropic-compatible endpoints.
+- **Model providers:** OpenAI, Anthropic, OpenRouter, Ollama local and cloud, DeepSeek, Groq, Mistral AI, Together AI, Fireworks AI, xAI, Amazon Bedrock, Moonshot (Kimi), Z.AI, AgentRouter, Kilo Gateway, Vercel AI Gateway, NVIDIA NIM, Cloudflare Models, UberLLM, and Morse, plus custom OpenAI- or Anthropic-compatible endpoints.
 - **Mitsu’s MCP server** connects models to a catalog of 165+ Red Team Armory tools across 17 categories, plus custom CLI wrappers and external MCP servers.
 - **Persistent engagement Intel** for targets, findings, services, vulnerabilities, domains, IPs, accounts, people, and working observations.
 - **Three operating modes:** Recon, Guided, and AutoPwn.
@@ -402,7 +402,13 @@ Mitsu can read and update Intel through MCP during a session. Older session data
 
 ## Models and providers
 
-Mitsu connects to the OpenAI and Anthropic APIs directly. Other built-in connections include OpenRouter, NVIDIA NIM, Ollama, DeepSeek, and Moonshot (Kimi) through OpenAI-compatible APIs, plus Cloudflare Models through a Cloudflare account endpoint. You can also configure a custom endpoint that follows either the OpenAI or Anthropic API format.
+Mitsu supports these model connections:
+
+- **Direct and account-backed:** OpenAI, Anthropic, Google Gemini, and Google Cloud Vertex AI.
+- **OpenAI-compatible APIs:** OpenRouter, Ollama local and cloud, DeepSeek, Groq, Mistral AI, Together AI, Fireworks AI, xAI, Moonshot (Kimi), Z.AI, AgentRouter, Kilo Gateway, Vercel AI Gateway, NVIDIA NIM, UberLLM, Morse, and custom endpoints.
+- **Cloud and gateway integrations:** Cloudflare Models, LiteLLM, and Amazon Bedrock through LiteLLM and local AWS credentials.
+
+Provider setup supports API keys, supported account authentication, or local credentials where the provider requires them. Custom endpoints can use either the OpenAI or Anthropic API format.
 
 Image input is supported for models that accept vision. Paste an image into chat or attach one from the session workspace; Mitsu checks the selected model’s image capability before sending it. Supported formats include PNG, JPEG, WebP, and GIF. Image support depends on the provider and specific model, so choose a vision-capable model when working from screenshots or other images.
 
@@ -414,7 +420,7 @@ Configure search sources with <code>/config</code>. Mitsu can query multiple con
 
 | Connection type | Search engines |
 | --- | --- |
-| Direct search, no key | DuckDuckGo, Google, Bing, Brave, Mojeek, Ecosia, Yahoo, Startpage |
+| Direct search, no key | DuckDuckGo, Google, Bing, Brave, Mojeek, Ecosia, Yahoo, Startpage, Keenable (optional `KEENABLE_API_KEY`) |
 | API key or account | Exa, Tavily, Ollama Web Search, Brave Search API, Serper, SerpApi, Firecrawl, Google Programmable Search |
 | Self-hosted metasearch | SearXNG |
 
@@ -553,28 +559,31 @@ mitsu/
 
 ## Disclaimer
 
-### Cute companion, serious rules ✦
+> ### Cute companion, serious rules ✦
+> 
+> Mitsu is a tool; the person operating her is responsible for every target, command, and result. Use her only where you have explicit permission and keep all activity within the agreed scope. The project’s maintainers are not responsible for unauthorized use or damage caused by misuse.
+> 
+> **Good places to use Mitsu**
 
-Mitsu is a tool; the person operating her is responsible for every target, command, and result. Use her only where you have explicit permission and keep all activity within the agreed scope. The project’s maintainers are not responsible for unauthorized use or damage caused by misuse.
-
-**Good places to use Mitsu**
-
-- CTFs, cyber ranges, and isolated labs.
-- Authorized penetration tests and internal security assessments.
-- Systems and accounts you own or have clear permission to test.
-
-**Do not use Mitsu to**
-
-- Access or test systems without authorization, or go beyond the approved scope.
-- Steal data or credentials, disrupt services, cause damage, evade monitoring, or establish unauthorized persistence.
-- Run destructive or disruptive checks unless they are explicitly authorized in the rules of engagement.
-
-Mitsu may handle sensitive assessment data. Before sending prompts, Intel, tool output, credentials, or images, check the privacy and retention terms of the model provider you selected. Privacy protections and data handling vary by provider and account settings; Mitsu cannot guarantee what a third-party service does with submitted data. Also review the terms of any search service or external MCP server you connect. Check tool output and verify evidence before reporting findings. If permission or scope is unclear, pause and ask first.
+> - CTFs, cyber ranges, and isolated labs.
+> - Authorized penetration tests and internal security assessments.
+> - Systems and accounts you own or have clear permission to test.
+> 
+> **Do not use Mitsu to**
+> 
+> - Access or test systems without authorization, or go beyond the approved scope.
+> - Steal data or credentials, disrupt services, cause damage, evade monitoring, or establish unauthorized persistence.
+> - Run destructive or disruptive checks unless they are explicitly authorized in the rules of engagement.
+>
+> Mitsu may handle sensitive assessment data. Before sending prompts, Intel, tool output, credentials, or images, check the privacy and retention terms of the model provider you selected. Privacy protections and data handling vary by provider and account settings; Mitsu cannot guarantee what a third-party service does with submitted data. Also review the terms of any search service or external MCP server you connect. Check tool output and verify evidence before reporting findings. If permission or scope is unclear, pause and ask first.
 
 ## License
 
 MIT License
 
+<details> 
+    
+```
 Copyright (c) 2026 ARCANGEL0
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -594,6 +603,9 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+</details>
 
 <div align="center">
 
