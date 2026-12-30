@@ -36,7 +36,7 @@ from textual.widgets import Button, Input, OptionList, SelectionList, Static, Te
 
 from mitsu import __version__
 from mitsu.armory import CATEGORY_BY_ID, TOOLS, TOOLS_BY_CATEGORY, TOOL_BY_ID
-from mitsu.agents import finish_interrupted_tools, history_from_legacy, run_agent_turn
+from mitsu.agents import SwarmEvent, SwarmScheduler, SwarmState, SwarmTask, WorkerResult, WorkerRuntime, finish_interrupted_tools, history_from_legacy, run_agent_turn
 from mitsu.tui.chat_rendering import COPY_TAG, CopyableMarkdown, render_copy_tag
 from mitsu.pets import COMPANIONS, companion_by_id
 from mitsu.config import PROVIDER_BY_ID, THEMES, CredentialStore, SessionStore
@@ -78,7 +78,7 @@ from mitsu.tui.widgets import MitsuCompanion
 from mitsu.tools import AgentToolHost
 from mitsu.tools.redaction import redact_command, redact_history, redact_value
 from mitsu.tools.custom_mcp import validate_custom_tool_definitions
-from mitsu.tui.dialogs import ConfigurationDialog, ProviderDialog, SearchEngineDialog
+from mitsu.tui.dialogs import ConfigurationDialog, ProviderDialog, SearchEngineDialog, SkillsDialog, UsageConfigurationDialog
 from mitsu.tui.file_references import (
     file_reference_at_cursor,
     normalize_file_paste,
@@ -1282,7 +1282,7 @@ class OperatorDialog(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class SudoPasswordDialog(ModalScreen[str | None]):
+class SudoPasswordDialog(ModalScreen[tuple[str | None, bool]]):
     BINDINGS = [Binding("escape", "cancel", "Cancel command", priority=True)]
 
     def __init__(self, command: str) -> None:
@@ -1298,9 +1298,10 @@ class SudoPasswordDialog(ModalScreen[str | None]):
                 markup=False,
             )
             yield Static(f"$ {self.command}", id="sudo-password-command", markup=False)
-            yield Static("Password is used once and never saved.", id="sudo-password-note", markup=False)
+            yield Static("Password is used once and never saved unless you choose to save it.", id="sudo-password-note", markup=False)
             yield Input(placeholder="Enter sudo password", password=True, id="sudo-password-input")
             with Horizontal(id="sudo-password-actions"):
+                yield Button("Run, and save for session", id="sudo-password-save", compact=True)
                 yield Button("Run", id="sudo-password-submit", compact=True)
                 yield Button("Back", id="sudo-password-cancel", compact=True)
             yield Static("Enter run    Esc back", id="sudo-password-hint", markup=False)
@@ -1310,17 +1311,18 @@ class SudoPasswordDialog(ModalScreen[str | None]):
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "sudo-password-input" and event.value:
-            self.dismiss(event.value)
+            self.dismiss((event.value, False))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "sudo-password-submit":
+        if event.button.id in {"sudo-password-submit", "sudo-password-save"}:
             password = self.query_one("#sudo-password-input", Input).value
-            self.dismiss(password or None)
+            save = event.button.id == "sudo-password-save"
+            self.dismiss((password or None, save))
         elif event.button.id == "sudo-password-cancel":
-            self.dismiss(None)
+            self.dismiss((None, False))
 
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        self.dismiss((None, False))
 
 
 class ShowCommandDialog(ModalScreen[bool]):
@@ -1975,6 +1977,7 @@ class SessionScreen(Screen):
             "mitsu",
         )
         self.sessions = sessions
+        self.skill_store = self.app.skill_store
         self.theme_id = theme_id
         self._remove_legacy_search_entries()
         self._remove_legacy_level_entries()
@@ -2075,6 +2078,24 @@ class SessionScreen(Screen):
             mode_dialog=self._request_mode_change,
             tool_result_handler=self._capture_scan_intel,
             surface_map_handler=self._generate_surface_map,
+            swarm_handler=self._handle_swarm,
+        )
+        swarm_settings = self.app.preferences.swarm_settings()
+        saved_swarm = session.get("swarm")
+        if isinstance(saved_swarm, dict) and saved_swarm.get("swarm_id"):
+            swarm_state = SwarmState.from_dict(saved_swarm, swarm_settings.limits())
+            for task in swarm_state.tasks.values():
+                if task.status == "running":
+                    task.status = "queued"
+            if swarm_state.status == "running":
+                swarm_state.status = "paused"
+        else:
+            swarm_state = SwarmState.create("", swarm_settings.limits())
+        self._swarm_scheduler = SwarmScheduler(
+            self._tool_host,
+            self._run_swarm_worker,
+            self._handle_swarm_event,
+            state=swarm_state,
         )
         self._closing_session = False
         self._map_cancel: RequestCancellation | None = None
@@ -2118,6 +2139,7 @@ class SessionScreen(Screen):
         self._stream_preview: ChatMessage | None = None
         self._exact_usage: dict[str, int] = {}
         self._retry_state: dict[str, Any] | None = None
+        self._saved_sudo_password: str | None = None
 
     def compose(self) -> ComposeResult:
         yield SessionTopBar(
@@ -2138,6 +2160,7 @@ class SessionScreen(Screen):
                 yield Static(str(self.workspace), id="project-path", markup=False)
                 yield Static("Investigation intensity:", classes="session-label", markup=False)
                 yield Static("", id="aggressive-level", markup=False)
+                yield Static(self._swarm_status_text(), id="swarm-status", markup=False)
                 yield Static("Search", classes="session-label", id="search-label", markup=False)
                 yield Static("", id="search-status", markup=False)
             with Vertical(id="session-transcript-panel"):
@@ -2214,6 +2237,116 @@ class SessionScreen(Screen):
         self.call_after_refresh(self._focus_prompt)
         self.query_one(MitsuCompanion).set_state("idle")
         self._tool_connection_task = asyncio.create_task(self._connect_tool_host())
+
+    async def _handle_swarm(self, action: str, values: dict[str, Any]) -> str:
+        if not self.app.preferences.swarm_settings().enabled:
+            return json.dumps({"status": "disabled", "message": "Enable swarm orchestration in configuration first."})
+        if action == "delegate":
+            settings = self.app.preferences.swarm_settings()
+            self._swarm_scheduler.state.limits = settings.limits()
+            if settings.delegation_requires_approval and not await self._approve_tool("mitsu__swarm_delegate", values):
+                return json.dumps({"status": "rejected", "message": "Delegation was not approved."})
+            return await self._swarm_scheduler.delegate(
+                str(values.get("reason") or "Delegated investigation"),
+                list(values.get("tasks") or []),
+            )
+        if action == "status":
+            return json.dumps(self._swarm_scheduler.status(), ensure_ascii=False)
+        if action == "inspect":
+            return json.dumps(
+                self._swarm_scheduler.inspect(str(values.get("worker_id", "")), str(values.get("task_id", ""))),
+                ensure_ascii=False,
+            )
+        if action == "cancel":
+            return await self._swarm_scheduler.cancel(
+                str(values.get("worker_id", "")),
+                str(values.get("task_id", "")),
+                bool(values.get("all_workers", False)),
+            )
+        if action == "pause":
+            return await self._swarm_scheduler.pause()
+        if action == "resume":
+            return await self._swarm_scheduler.resume()
+        if action == "merge":
+            return await self._merge_swarm_proposals(values)
+        if action == "synthesize":
+            return json.dumps(
+                [result.to_dict() for result in self._swarm_scheduler.state.results.values()],
+                ensure_ascii=False,
+            )
+        return json.dumps({"status": "error", "message": f"Unknown swarm action: {action}"})
+
+    async def _merge_swarm_proposals(self, values: dict[str, Any]) -> str:
+        # Keep the worker ID with merged Intel so the source is traceable.
+        state = self._swarm_scheduler.state
+        task_id = str(values.get("task_id", ""))
+        worker_id = str(values.get("worker_id", ""))
+        result = state.results.get(task_id) if task_id else next(
+            (item for item in state.results.values() if item.worker_id == worker_id), None
+        )
+        if result is None:
+            return json.dumps({"status": "not_found"})
+        indexes = values.get("proposal_indexes")
+        selected = result.intel_proposals if not isinstance(indexes, list) else [
+            result.intel_proposals[index]
+            for index in indexes
+            if isinstance(index, int) and 0 <= index < len(result.intel_proposals)
+        ]
+        merged = []
+        for proposal in selected:
+            tool = str(proposal.get("tool", ""))
+            arguments = proposal.get("arguments")
+            if not isinstance(arguments, dict):
+                continue
+            action_name = tool.removeprefix("mitsu__")
+            if action_name.startswith("intel_"):
+                merged.append(await self._update_session_intel(action_name.removeprefix("intel_"), arguments))
+            elif action_name in {"record_exploit", "remove_exploit", "session_upsert"}:
+                merged.append(await self._update_session_intel(action_name, arguments))
+        return json.dumps({"status": "merged", "count": len(merged), "results": merged}, ensure_ascii=False)
+
+    async def _run_swarm_worker(self, task: SwarmTask, tool_host: Any) -> WorkerResult:
+        # Worker provider and model are set by the operator.
+        settings = self.app.preferences.swarm_settings()
+        runtime = WorkerRuntime(
+            self.provider,
+            self._system_prompt(),
+            self.mode,
+            self._approve_tool if settings.worker_actions_require_approval else (lambda _name, _args: asyncio.sleep(0, result=True)),
+        )
+        return await runtime.run(task, tool_host)
+
+    async def _handle_swarm_event(self, event: SwarmEvent) -> None:
+        if event.kind == "worker_started":
+            self._set_activity(f"Mitsu delegated: {event.data.get('role', 'task')}")
+        elif event.kind == "worker_result":
+            self._set_activity(f"Delegated task finished: {event.data.get('role', 'task')}")
+            result = self._swarm_scheduler.state.results.get(event.task_id)
+            if result and result.intel_proposals:
+                self._set_activity(f"Worker proposal ready for review: {event.data.get('role', 'task')}")
+        elif event.kind == "swarm_completed":
+            self._set_activity("Mitsu finished the delegated task group.")
+        self.session["swarm"] = self._swarm_scheduler.state.to_dict() if self._swarm_scheduler.state else {}
+        self.sessions.save_session(self.session)
+        if self.is_mounted and not self._closing_session:
+            self.query_one("#swarm-status", Static).update(self._swarm_status_text())
+
+    def _swarm_status_text(self) -> str:
+        # Read-only status view for delegated work.
+        state = self._swarm_scheduler.state if hasattr(self, "_swarm_scheduler") else None
+        if state is None or not state.tasks:
+            return ""
+        icons = {"running": "◆", "completed": "✓", "failed": "×", "cancelled": "×", "waiting_dependency": "…", "queued": "·"}
+        labels = {"running": "LIVE", "completed": "DONE", "failed": "FAIL", "cancelled": "STOP", "waiting_dependency": "WAIT", "queued": "NEXT"}
+        rows = [f"✦ SWARM  {state.status.upper()}"]
+        for task in list(state.tasks.values())[:6]:
+            icon = icons.get(task.status, "·")
+            label = labels.get(task.status, task.status.upper())
+            role = " ".join(task.role.split())[:16]
+            rows.append(f"{icon} {role:<16} {label}")
+        if len(state.tasks) > 6:
+            rows.append(f"+{len(state.tasks) - 6} more")
+        return "\n".join(rows)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id or ""
@@ -3771,8 +3904,12 @@ class SessionScreen(Screen):
         return str(answer) if answer is not None else None
 
     async def _request_sudo_password(self, command: str) -> str | None:
-        answer = await self._await_modal(SudoPasswordDialog(redact_command(command)))
-        return str(answer) if answer is not None else None
+        if self._saved_sudo_password is not None:
+            return self._saved_sudo_password
+        password, save = await self._await_modal(SudoPasswordDialog(redact_command(command)))
+        if save and password is not None:
+            self._saved_sudo_password = password
+        return str(password) if password is not None else None
 
     async def _show_command(self, message: str, command: str) -> bool:
         copied = bool(await self._await_modal(ShowCommandDialog(message, command)))
@@ -5266,6 +5403,11 @@ class SessionScreen(Screen):
                 SearchEngineDialog(self.app.credentials),
                 self._search_engines_dialog_closed,
             )
+        elif selection == "skills":
+            self.app.push_screen(
+                SkillsDialog(self.app.skill_store),
+                self._skills_dialog_closed,
+            )
         elif selection == "provider":
             self.app.push_screen(
                 ProviderDialog(self.app.credentials, "connect"),
@@ -5276,8 +5418,21 @@ class SessionScreen(Screen):
                 MCPConfigDialog(self.app.credentials.path.parent / "mcp_servers.json"),
                 self._mcp_dialog_closed,
             )
+        elif selection == "usage":
+            self.app.push_screen(
+                UsageConfigurationDialog(self.app.preferences),
+                self._usage_configuration_closed,
+            )
         else:
             self.call_after_refresh(self._focus_prompt)
+
+    def _usage_configuration_closed(self, _saved: bool | None) -> None:
+        self.call_after_refresh(self._focus_prompt)
+
+    def _skills_dialog_closed(self, saved: bool | None) -> None:
+        self.call_after_refresh(self._focus_prompt)
+        if saved:
+            self._set_activity("Skill settings saved. Enabled skills will be loaded for new tool sessions.")
 
     def _mcp_dialog_closed(self, saved: bool) -> None:
         self.call_after_refresh(self._focus_prompt)
@@ -5310,7 +5465,9 @@ class SessionScreen(Screen):
             mode_dialog=self._request_mode_change,
             tool_result_handler=self._capture_scan_intel,
             surface_map_handler=self._generate_surface_map,
+            swarm_handler=self._handle_swarm,
         )
+        self._swarm_scheduler.tool_host = self._tool_host
         self._tool_host_ready = asyncio.Event()
         self._tool_host_shutdown = asyncio.Event()
         self._tool_connection_task = asyncio.create_task(self._connect_tool_host())
@@ -5545,6 +5702,12 @@ class SessionScreen(Screen):
             f"{sum(len(item.get('evidence', [])) if isinstance(item.get('evidence'), list) else 0 for item in self.assets if isinstance(item, dict))} asset evidence records"
         )
         intel_snapshot = intel_context(self.intel)
+        enabled_skills = self.skill_store.enabled_instructions()
+        skill_context = ""
+        if enabled_skills:
+            skill_context = "\n\nENABLED SKILLS\n" + "\n\n".join(
+                f"[{name}]\n{instructions}" for name, instructions in enabled_skills
+            )
         current_date = date.today().isoformat()
         base = f"""You are Mitsu: the operator’s cute, sharp, hands-on red-team partner. Help with CTFs, labs, and security work the operator is authorized to perform. Be warm and playful, but keep the technical work precise and evidence-led. Today’s date is {current_date}. For latest/current news searches, use today’s context and do not add an old year unless the operator requested it.
 
@@ -5604,6 +5767,12 @@ ASSESSMENT WORKFLOW
 5. Match each check to a confirmed open service. For example, only try SSH credentials when SSH is exposed, and use an RDP client only for an exposed RDP service. A reachable host alone does not justify trying unrelated protocols. Use the exact installed client reported by `mitsu__armory_tool_catalog` or the host’s command lookup; don’t cycle guessed executable aliases. If an Armory tool is missing, `mitsu__armory_run` asks before installing it and runs it after successful installation. Keep arguments scoped to the authorized host, and don’t put passwords in command-line arguments or transcript text.
 6. Before installing any package, dependency, CLI, or script-based tool through shell, call `mitsu__user_dialog` to design a compact dialog with a title, a clear reason, and one required choice question containing explicit Yes and No options. Set `install_target` to the exact package or tool names. If its result includes `install_approved`, that approval is registered for those exact packages; run the install without asking again. The shell runner holds that approval through retries and clears it after a successful install, so don’t open another dialog for the same attempt. Run the install only after Yes; the command runner also blocks unapproved installs. Armory installs have their own confirmation dialog. Never install merely because AutoPwn is selected. If an authorized command needs sudo, don’t avoid the step or ask for the password in chat: run the command through the shell tool with sudo and let its masked TUI prompt ask the operator for the password. Never put a sudo password in a general dialog, command argument, or transcript. If sudo is unavailable or the operator cancels, report that and choose a useful alternative.
 7. Design dialogs around what you need from the operator instead of asking choices in plain chat. Call `mitsu__user_dialog` with your own concise title and message, then build one or more question objects: use `choice` for a decision, `multi_choice` for a questionnaire, or `text` for a value or explanation. Give every question a useful id and prompt, concrete options where needed, and a clear submit label. Add an “Other” input when it helps. Don’t repeat answers or interrupt for choices that do not affect the work. Whenever the operator needs to run a command in their own terminal or environment, call `mitsu__show_cmd` with a short explanation and the exact command; let its Copy/Cancel dialog handle the handoff instead of asking them to copy it from chat text. Keep the command out of your reply text. If they cancel, adapt without running it on their behalf.
+SWARM DELEGATION
+- You may call `mitsu__swarm_delegate` when the investigation has independent work that can run in parallel, or when the operator explicitly asks for delegation. Decide the worker roles from the task, rather than using a fixed role list.
+- Pass a `tasks` array. Each task should use `task_id`, `role`, and `objective`, with `success_criteria`, `scope_refs`, `context_refs`, `allowed_tools`, `dependencies`, and `limits` when useful. The aliases `id`, `title`, and `description` are accepted, but prefer the canonical names in new calls.
+- Keep each objective narrow and tied to the authorized scope. Do not create duplicate tasks or delegate work that depends on another task unless you set `dependencies`.
+- Workers use the provider and model selected by the operator. They cannot create another swarm. Their Intel changes are proposals only; inspect results and merge selected proposals with `mitsu__swarm_merge` after reviewing the evidence.
+- Use `mitsu__swarm_status` to check progress and `mitsu__swarm_inspect` for a worker result. Do not claim delegated work ran until the status or result confirms it.
 8. For current-news questions, use one precise web search with the requested place/topic and the current date. The search tool queries every configured engine concurrently and merges duplicate links. If some engines fail, report which ones returned results and which were unavailable; if none return recognizable links, explain that the provider/parser failed and never claim the topic has no results. If no engines are configured, tell the operator to configure them with /config. Only make one focused alternate query when it is likely to improve coverage.
 9. Explain observed facts, hypotheses, and confidence separately. Never invent hosts, scan results, findings, credentials, or tool output. When a check fails, say what that result rules out, then pick a different evidence-led check; distinguish a local tool/dependency error from a target response. Retry when it can validate a specific hypothesis, and put that reason in the tool purpose. If a relevant local command fails only because it lacks permission, retry through the shell tool with sudo and let the masked password prompt handle it instead of abandoning the check. Do not stop just because a command failed or repeat near-identical payloads without learning anything. A zero exit status only proves the local process completed; HTTP 200 or payload delivery alone does not prove target-side code execution. For exploit attempts, require an observable harmless proof or a verified callback before calling RCE confirmed. If operator input is genuinely needed, ask one concrete question.
 10. Stop before destructive changes, denial of service, persistence, or accessing unrelated users’ data. Don’t expand the authorized target based on a redirect, DNS record, certificate, or page link alone.
@@ -5645,7 +5814,7 @@ PERSONALITY AND OUTPUT
 - If the operator provides output or files, analyze those directly rather than restarting the workflow. Clearly label unverified leads and never claim an action succeeded without its tool result.
 
 CURRENT MODE: {self.mode}
-{self._mode_prompt_instruction()}"""
+{self._mode_prompt_instruction()}{skill_context}"""
         return base
 
     def _mode_prompt_instruction(self) -> str:
@@ -5736,10 +5905,12 @@ CURRENT MODE: {self.mode}
         if can_rewind:
             actions.append("Rewind")
         await self._remove_message_actions_menu()
-        conversation = self.query_one("#conversation", ConversationScroll)
         menu = MessageActionsMenu(message_widget.message_text, message_index, self, actions)
-        await conversation.mount(menu, after=message_widget)
-        conversation.scroll_to_widget(menu, animate=False)
+        await self.mount(menu)
+        region = message_widget.region
+        menu.styles.position = "absolute"
+        menu.styles.layer = "above"
+        menu.styles.offset = (region.x + 2, region.y + 1)
         self._message_actions_menu = menu
 
 

@@ -8,17 +8,17 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.events import ScreenResume, ScreenSuspend
+from textual.events import Resize, ScreenResume, ScreenSuspend
 from textual.screen import Screen
 from textual.widgets import Input, OptionList, Static
 
 from mitsu.pets import COMPANIONS, companion_by_id
-from mitsu.config import PROVIDERS, PROVIDER_BY_ID, THEMES, CredentialStore, PreferencesStore
+from mitsu.config import PROVIDERS, PROVIDER_BY_ID, THEMES, CredentialStore, PreferencesStore, SkillStore
 from mitsu.providers import ProviderRequestError, list_models, test_connection
 from mitsu.providers import codex_cli
 from mitsu.providers import google_cloud
 from mitsu.tui.branding import MOON_YELLOW
-from mitsu.tui.dialogs import SearchEnginePanel
+from mitsu.tui.dialogs import SearchEnginePanel, SkillPanel
 from mitsu.tui.widgets import CityScene, MitsuCompanion, MoonScene
 
 
@@ -56,6 +56,7 @@ class OnboardingScreen(Screen):
         self.model_options: list[str] = []
         self.loading_models = False
         self.preferences_data = preferences.load()
+        self.skills = SkillStore()
         self.theme_id = self.preferences_data.get("theme", "ember")
         self.companion_id = self.preferences_data.get("companion", "mitsu")
         if self.companion_id not in {companion.id for companion in COMPANIONS}:
@@ -144,6 +145,13 @@ class OnboardingScreen(Screen):
                         on_finish=self._search_engine_page_finished,
                         id="wizard-search-engines",
                     )
+                with Vertical(id="wizard-page-skills", classes="wizard-page"):
+                    yield SkillPanel(
+                        self.skills,
+                        onboarding=True,
+                        on_finish=self._skill_page_finished,
+                        id="wizard-skills",
+                    )
                 with Vertical(id="wizard-page-style", classes="wizard-page"):
                     yield Static("PICK YOUR COLORS", classes="wizard-title", markup=False)
                     yield Static("Choose the glow for your command center.", classes="wizard-copy", markup=False)
@@ -185,6 +193,7 @@ class OnboardingScreen(Screen):
         self._update_provider_key_title()
         self._show_companion()
         self._show_step()
+        self._resize_banner(self.size.height)
         self._apply_theme()
         self.query_one(MitsuCompanion).set_state("running_right")
 
@@ -195,6 +204,24 @@ class OnboardingScreen(Screen):
     def on_screen_resume(self, _event: ScreenResume) -> None:
         for mascot in self.query(MitsuCompanion):
             mascot.set_modal_suspended(False)
+
+    def on_resize(self, event: Resize) -> None:
+        self._resize_banner(event.size.height)
+
+    def _resize_banner(self, terminal_height: int) -> None:
+        if not self.is_mounted:
+            return
+        banner_height = max(8, min(19, round(terminal_height * 0.30)))
+        moon_height = max(4, round(banner_height * 0.47))
+        landscape_height = max(3, banner_height - moon_height)
+        masthead = self.query_one("#wizard-masthead")
+        masthead.styles.height = banner_height
+        masthead.styles.overflow = "hidden"
+        moon = self.query_one("#wizard-moon", MoonScene)
+        moon.set_scene_height(moon_height)
+        self.query_one("#wizard-landscape").styles.height = landscape_height
+        city = self.query_one("#wizard-city", CityScene)
+        city.set_scene_height(landscape_height)
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         if event.option_index is None:
@@ -272,6 +299,9 @@ class OnboardingScreen(Screen):
             if panel.stage == "list":
                 panel._finish(False)
             return
+        if self.stage == "skills":
+            self.query_one("#wizard-skills", SkillPanel)._finish(False)
+            return
         await self.action_back_step()
 
     async def action_wizard_right(self) -> None:
@@ -289,6 +319,9 @@ class OnboardingScreen(Screen):
             panel = self.query_one("#wizard-search-engines", SearchEnginePanel)
             if panel.stage == "list":
                 panel._save_and_close()
+            return
+        if self.stage == "skills":
+            self.query_one("#wizard-skills", SkillPanel)._finish(True)
             return
         await self._advance_step()
 
@@ -339,6 +372,8 @@ class OnboardingScreen(Screen):
                 await self._select_model(highlighted)
         elif self.stage == "custom_model":
             await self._accept_custom_model(self.query_one("#custom-model-name", Input).value)
+        elif self.stage == "skills":
+            self.query_one("#wizard-skills", SkillPanel)._finish(True)
         elif self.stage == "style":
             highlighted = self.query_one("#theme-list", OptionList).highlighted
             self._select_theme(highlighted if highlighted is not None else 0)
@@ -539,6 +574,13 @@ class OnboardingScreen(Screen):
 
     def _search_engine_page_finished(self, saved: bool) -> None:
         if saved:
+            self._go_to("skills")
+        elif self.step_index > 0:
+            self.step_index -= 1
+            self._show_step()
+
+    def _skill_page_finished(self, saved: bool) -> None:
+        if saved:
             self._go_to("style")
         elif self.step_index > 0:
             self.step_index -= 1
@@ -621,7 +663,7 @@ class OnboardingScreen(Screen):
             if self.provider_id == "cloudflare":
                 steps.append("cloudflare_account")
             steps.append("models")
-        steps.extend(("search", "style", "companion"))
+        steps.extend(("search", "skills", "style", "companion"))
         return steps
 
     def _rebuild_steps(self) -> None:
@@ -648,7 +690,7 @@ class OnboardingScreen(Screen):
             self.query_one("#auth-method-copy", Static).update(detail)
         page_ids = (
             "welcome", "provider", "custom-url", "api-key", "auth-method", "cloudflare-account",
-            "models", "custom-model", "search", "style", "companion",
+            "models", "custom-model", "search", "skills", "style", "companion",
         )
         stage_to_page = {
             "custom_url": "custom-url",
@@ -673,6 +715,7 @@ class OnboardingScreen(Screen):
             "models": "model-list",
             "custom_model": "custom-model-name",
             "search": "search-engine-list",
+            "skills": "skill-list",
             "style": "theme-list",
             "companion": "companion-list",
         }

@@ -11,6 +11,7 @@ import tempfile
 from typing import Any
 
 from .catalog import PROVIDERS, PROVIDER_BY_ID, THEMES
+from .swarm_settings import SwarmSettings
 
 
 def _config_root() -> Path:
@@ -85,11 +86,7 @@ class CredentialStore:
             # LiteLLM routes by model ID and needs a base URL only for self-hosted endpoints.
             if not profile.get("base_url") and spec.protocol != "litellm":
                 continue
-            has_account_token = (
-                spec.id != "anthropic"
-                and profile.get("auth_method") == "account"
-                and profile.get("access_token")
-            )
+            has_account_token = False
             has_claude_code = spec.id == "anthropic" and profile.get("auth_method") == "claude_code"
             has_codex_cli = spec.id == "openai" and profile.get("auth_method") == "codex_cli"
             if spec.requires_api_key and not profile.get("api_key") and not has_account_token and not has_claude_code and not has_codex_cli:
@@ -108,11 +105,7 @@ class CredentialStore:
         spec = PROVIDER_BY_ID.get(str(profile.get("provider_id")))
         if not spec:
             return False
-        has_account_token = (
-            spec.id != "anthropic"
-            and profile.get("auth_method") == "account"
-            and profile.get("access_token")
-        )
+        has_account_token = False
         has_claude_code = spec.id == "anthropic" and profile.get("auth_method") == "claude_code"
         has_codex_cli = spec.id == "openai" and profile.get("auth_method") == "codex_cli"
         if spec.requires_api_key and not profile.get("api_key") and not has_account_token and not has_claude_code and not has_codex_cli:
@@ -214,6 +207,13 @@ class PreferencesStore:
         current = self.load()
         current.update(values)
         _atomic_json(self.path, current, private=False)
+
+    def swarm_settings(self) -> SwarmSettings:
+        values = self.load().get("swarm", {})
+        return SwarmSettings.from_dict(values if isinstance(values, dict) else {})
+
+    def save_swarm_settings(self, settings: SwarmSettings) -> None:
+        self.save({"swarm": settings.to_dict()})
 
 
 class SessionStore:

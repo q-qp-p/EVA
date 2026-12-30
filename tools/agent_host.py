@@ -59,6 +59,7 @@ SurfaceMapHandler = Callable[
     [list[dict[str, Any]] | None],
     Awaitable[dict[str, Any]],
 ]
+SwarmHandler = Callable[[str, dict[str, Any]], Awaitable[str]]
 
 
 def _is_low_impact_recon_command(command: str) -> bool:
@@ -225,6 +226,7 @@ class AgentToolHost:
         mode_dialog: ModeDialogHandler | None = None,
         tool_result_handler: ToolResultHandler | None = None,
         surface_map_handler: SurfaceMapHandler | None = None,
+        swarm_handler: SwarmHandler | None = None,
     ) -> None:
         self.workspace = workspace.resolve()
         self.ask_user = ask_user
@@ -236,6 +238,7 @@ class AgentToolHost:
         self.mode_dialog = mode_dialog
         self.tool_result_handler = tool_result_handler
         self.surface_map_handler = surface_map_handler
+        self.swarm_handler = swarm_handler
         self.install_approvals: dict[str, float] = {}
         self.server = MCPServer("Mitsu built-in tools")
         self._stack = AsyncExitStack()
@@ -570,6 +573,78 @@ class AgentToolHost:
             """Set a concise title for a session that still has its default title. An operator-set title always takes priority."""
             return await self._update_session_intel("upsert_title", {"title": title})
 
+        @self.server.tool(annotations=ToolAnnotations(read_only_hint=False, open_world_hint=False))
+        async def swarm_delegate(tasks: list[dict[str, Any]], reason: str = "") -> str:
+            """Create parallel delegated tasks and return their IDs and status.
+
+            Use this when separate workers can investigate distinct, independent questions.
+            Each task should normally contain task_id, role, objective, success_criteria,
+            scope_refs, context_refs, allowed_tools, dependencies, and optional limits.
+            The aliases id, title, and description are also accepted for task_id, role,
+            and objective. Example: {"id": "web", "title": "Web review",
+            "description": "Review the confirmed web services", "scope_refs": ["target"]}.
+            Workers return proposals; primary Mitsu reviews them with swarm_inspect and
+            chooses what to merge with swarm_merge. Workers cannot create another swarm.
+            """
+            if self.swarm_handler is None:
+                raise ToolHostError("Swarm orchestration is not available in this session.")
+            if not isinstance(tasks, list) or not tasks or len(tasks) > 32:
+                raise ToolHostError("Provide between one and thirty-two delegated tasks.")
+            return await self.swarm_handler("delegate", {"tasks": tasks, "reason": reason})
+
+        @self.server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+        async def swarm_status() -> str:
+            """Return compact status and usage for the current delegated swarm."""
+            if self.swarm_handler is None:
+                raise ToolHostError("Swarm orchestration is not available in this session.")
+            return await self.swarm_handler("status", {})
+
+        @self.server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+        async def swarm_inspect(worker_id: str = "", task_id: str = "") -> str:
+            """Inspect a delegated worker or task without returning its full transcript."""
+            if self.swarm_handler is None:
+                raise ToolHostError("Swarm orchestration is not available in this session.")
+            return await self.swarm_handler("inspect", {"worker_id": worker_id, "task_id": task_id})
+
+        @self.server.tool(annotations=ToolAnnotations(read_only_hint=False, open_world_hint=False))
+        async def swarm_cancel(worker_id: str = "", task_id: str = "", all_workers: bool = False) -> str:
+            """Cancel one delegated worker, one task, or all active delegated work."""
+            if self.swarm_handler is None:
+                raise ToolHostError("Swarm orchestration is not available in this session.")
+            return await self.swarm_handler(
+                "cancel", {"worker_id": worker_id, "task_id": task_id, "all_workers": all_workers}
+            )
+
+        @self.server.tool(annotations=ToolAnnotations(read_only_hint=False, open_world_hint=False))
+        async def swarm_pause() -> str:
+            """Pause new delegated work while allowing the operator to inspect the current run."""
+            if self.swarm_handler is None:
+                raise ToolHostError("Swarm orchestration is not available in this session.")
+            return await self.swarm_handler("pause", {})
+
+        @self.server.tool(annotations=ToolAnnotations(read_only_hint=False, open_world_hint=False))
+        async def swarm_resume() -> str:
+            """Resume queued delegated work after a pause."""
+            if self.swarm_handler is None:
+                raise ToolHostError("Swarm orchestration is not available in this session.")
+            return await self.swarm_handler("resume", {})
+
+        @self.server.tool(annotations=ToolAnnotations(read_only_hint=False, open_world_hint=False))
+        async def swarm_merge(worker_id: str = "", task_id: str = "", proposal_indexes: list[int] | None = None) -> str:
+            """Submit selected worker proposals to primary Mitsu for Intel merging."""
+            if self.swarm_handler is None:
+                raise ToolHostError("Swarm orchestration is not available in this session.")
+            return await self.swarm_handler(
+                "merge", {"worker_id": worker_id, "task_id": task_id, "proposal_indexes": proposal_indexes}
+            )
+
+        @self.server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+        async def swarm_synthesize() -> str:
+            """Return compact completed worker summaries for primary Mitsu synthesis."""
+            if self.swarm_handler is None:
+                raise ToolHostError("Swarm orchestration is not available in this session.")
+            return await self.swarm_handler("synthesize", {})
+
         @self.server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
         async def intel_get_map(
             section: Literal[
@@ -885,6 +960,9 @@ class AgentToolHost:
             )
         return tools
 
+    def scoped(self, allowed_tools: list[str] | None) -> "ScopedToolHost":
+        return ScopedToolHost(self, allowed_tools)
+
     def is_read_only(self, name: str) -> bool:
         definition = self._tools.get(name)
         return bool(definition and definition["read_only"])
@@ -898,6 +976,7 @@ class AgentToolHost:
                 name.endswith(("__record_exploit", "__remove_exploit"))
                 or name.endswith("__session_upsert")
                 or name.removeprefix("mitsu__").startswith("intel_")
+                or name.removeprefix("mitsu__").startswith("swarm_")
             )
         ):
             return False
@@ -917,6 +996,7 @@ class AgentToolHost:
                 name.endswith(("__record_exploit", "__remove_exploit"))
                 or name.endswith("__session_upsert")
                 or name.removeprefix("mitsu__").startswith("intel_")
+                or name.removeprefix("mitsu__").startswith("swarm_")
             )
         ):
             return True
@@ -1667,3 +1747,37 @@ class AgentToolHost:
     def _slug(value: str) -> str:
         slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", value).strip("_")
         return slug[:36] or "tool"
+
+
+class ScopedToolHost:
+    def __init__(self, host: AgentToolHost, allowed_tools: list[str] | None) -> None:
+        self.host = host
+        self.allowed_tools = {str(name) for name in (allowed_tools or []) if str(name)}
+        self.proposals: list[dict[str, Any]] = []
+
+    def provider_tools(self, mode: str) -> list[dict[str, Any]]:
+        tools = self.host.provider_tools(mode)
+        if not self.allowed_tools:
+            return [tool for tool in tools if not str(tool.get("name", "")).removeprefix("mitsu__").startswith("swarm_")]
+        return [tool for tool in tools if str(tool.get("name")) in self.allowed_tools]
+
+    def _allowed(self, name: str) -> bool:
+        return not self.allowed_tools or name in self.allowed_tools
+
+    def requires_guided_approval(self, name: str) -> bool:
+        return self.host.requires_guided_approval(name)
+
+    def recon_action_is_low_impact(self, name: str, arguments: Any) -> bool:
+        return self.host.recon_action_is_low_impact(name, arguments)
+
+    async def call(self, name: str, arguments: Any) -> tuple[str, bool, bool]:
+        # Mitsu reviews worker output before it reaches Intel.
+        if name.removeprefix("mitsu__").startswith("swarm_"):
+            return "Workers cannot create or control delegated workers.", True, False
+        if not self._allowed(name):
+            return f"Tool is not assigned to this worker: {name}", True, False
+        local_name = name.removeprefix("mitsu__")
+        if local_name.startswith("intel_") or local_name in {"record_exploit", "remove_exploit", "session_upsert"}:
+            self.proposals.append({"tool": name, "arguments": arguments})
+            return "Proposal recorded for primary Mitsu review.", False, False
+        return await self.host.call(name, arguments)

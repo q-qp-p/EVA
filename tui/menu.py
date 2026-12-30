@@ -18,13 +18,13 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.events import Key, Resize, ScreenResume, ScreenSuspend
 from textual.screen import Screen
-from textual.widgets import Input, Static
+from textual.widgets import Input, OptionList, Static
 
 from mitsu import __version__
 from mitsu.armory import CATEGORIES as ARMORY_CATEGORIES
 from mitsu.armory import TOOLS, TOOLS_BY_CATEGORY, TOOL_BY_ID
 from mitsu.pets import COMPANIONS, companion_by_id
-from mitsu.config import CredentialStore, PreferencesStore, PROVIDERS, PROVIDER_BY_ID, SessionStore, THEMES
+from mitsu.config import CredentialStore, PreferencesStore, PROVIDERS, PROVIDER_BY_ID, SessionStore, SkillStore, THEMES
 from mitsu.providers import ProviderRequestError, apply_reasoning_default, list_models, test_connection
 from mitsu.providers import codex_cli
 from mitsu.providers import google_cloud
@@ -41,7 +41,7 @@ from mitsu.services.redteam_armory import (
 from mitsu.tools.armory_mcp import resolve_executable
 from mitsu.tui.session import DeleteSessionDialog, MCPConfigDialog
 from mitsu.tui.branding import MOON_YELLOW
-from mitsu.tui.dialogs import SearchEngineDialog, UpdateConfirmationDialog
+from mitsu.tui.dialogs import SearchEngineDialog, SkillPanel, UpdateConfirmationDialog, UsageConfigurationPanel
 from mitsu.tui.updates import (
     UpdateCheck,
     UpdateError,
@@ -99,8 +99,10 @@ class MainMenuScreen(Screen):
         ("SET MODEL", "Uses the saved provider key to fetch and change the selected model."),
         ("CONFIGURE MCP SERVER", "Configure Mitsu’s built-in MCP server, its tools, custom CLI tools, and external MCP connections."),
         ("SEARCH PROVIDERS", "Configure and validate one or more web search sources."),
+        ("MANAGE SKILLS", "Enable or disable installed Skills and review their setup status."),
         ("REDTEAM ARMORY", "Browse assessment tools and install them with native packages or supported upstream methods."),
         ("CHANGE COMPANION", "Preview companions with the arrow keys, then press Enter to save."),
+        ("USAGE CONFIGURATION", "Set usage limits and the provider/model assigned to delegated workers."),
     )
 
     def __init__(self, credentials: CredentialStore, preferences: PreferencesStore, sessions: SessionStore) -> None:
@@ -108,6 +110,7 @@ class MainMenuScreen(Screen):
         self.credentials = credentials
         self.preferences = preferences
         self.sessions = sessions
+        self.skill_store = SkillStore()
         self.profile = credentials.active() or {}
         self.saved_preferences = preferences.load()
         self.records = sessions.list_sessions()
@@ -191,6 +194,8 @@ class MainMenuScreen(Screen):
                         yield Static("", id="menu-custom-tool-step", markup=False)
                         yield Input(placeholder="", id="menu-custom-tool-input")
                         yield Static("Enter next    Shift+Tab previous    Esc cancel", id="menu-custom-tool-nav-hint", markup=False)
+                    yield SkillPanel(self.skill_store, onboarding=False, on_finish=self._skills_inline_finished, id="menu-skills-panel")
+                    yield UsageConfigurationPanel(self.preferences, on_finish=self._usage_inline_finished, id="menu-usage-panel")
             yield Static(
                 "↑ / ↓ move    Enter select / open    Del remove session    ← / Esc command center    Tab switch panel",
                 id="menu-footer",
@@ -202,6 +207,9 @@ class MainMenuScreen(Screen):
         moon.accent = MOON_YELLOW
         moon.refresh()
         self.query_one(MitsuCompanion).set_state("running_right")
+        self.query_one("#menu-skills-panel", SkillPanel).display = False
+        self.query_one("#menu-usage-panel", UsageConfigurationPanel).display = False
+        self._fit_compact_layout(self.size.width, self.size.height)
         self._render_left_list()
         self._show_left_selection()
         self.call_after_refresh(self._restore_focus)
@@ -252,8 +260,14 @@ class MainMenuScreen(Screen):
             self._previous_custom_tool_field()
 
     def on_resize(self, _event: Resize) -> None:
+        self._fit_compact_layout(_event.size.width, _event.size.height)
         if self.is_mounted and self.right_items and self.panel_kind != "mcp_custom_tool_form":
             self.call_after_refresh(self._render_right_list)
+
+    def _fit_compact_layout(self, width: int, height: int) -> None:
+        if not self.is_mounted:
+            return
+        self.query_one("#menu-masthead").display = not (height < 36 or width < 108)
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "menu-model-search" and self.panel_kind == "configured_models":
@@ -490,6 +504,10 @@ class MainMenuScreen(Screen):
                 SearchEngineDialog(self.credentials),
                 self._search_engines_closed,
             )
+        elif action == "skills":
+            self._show_inline_panel("skills")
+        elif action == "usage":
+            self._show_inline_panel("usage")
         elif action == "armory":
             await self._open_armory()
         elif action == "armory_category":
@@ -517,7 +535,10 @@ class MainMenuScreen(Screen):
             self.left_index = 1
             self.active_panel = "right"
             self._show_left_selection()
-            self.right_index = 5
+            self.right_index = next(
+                (index for index, menu_item in enumerate(self.right_items) if menu_item.get("action") == "companions"),
+                0,
+            )
             self.right_items[self.right_index]["detail"] = f"Saved {companion.name} as your companion."
             self._render_left_list()
             self._render_right_list()
@@ -1156,6 +1177,42 @@ class MainMenuScreen(Screen):
                 "Search engine settings saved. Configured sources are ready for web searches."
             )
 
+    def _show_inline_panel(self, panel: str) -> None:
+        self.inline_flow = panel
+        self.query_one("#menu-right-list", MenuList).display = False
+        self.query_one("#menu-right-detail", Static).display = False
+        self.query_one("#menu-model-search", Input).display = False
+        self.query_one("#menu-skills-panel", SkillPanel).display = panel == "skills"
+        self.query_one("#menu-usage-panel", UsageConfigurationPanel).display = panel == "usage"
+        self.query_one("#menu-right-title", Static).update("MANAGE SKILLS" if panel == "skills" else "USAGE CONFIGURATION")
+        self.query_one("#menu-footer", Static).update("↑ / ↓ move    Tab toggle    Enter apply    Esc back")
+        if panel == "skills":
+            skills = self.query_one("#menu-skills-panel", SkillPanel)
+            skills._render_list()
+            skills.query_one("#skill-list", OptionList).focus()
+        else:
+            self.query_one("#menu-usage-panel", UsageConfigurationPanel).query_one("#usage-active-workers", Input).focus()
+
+    def _close_inline_panel(self) -> None:
+        self.inline_flow = None
+        self.query_one("#menu-skills-panel", SkillPanel).display = False
+        self.query_one("#menu-usage-panel", UsageConfigurationPanel).display = False
+        self.query_one("#menu-right-list", MenuList).display = True
+        self.query_one("#menu-right-detail", Static).display = True
+        self._show_left_selection()
+        self.active_panel = "right"
+        self.query_one("#menu-right-list", MenuList).focus()
+
+    def _skills_inline_finished(self, saved: bool | None) -> None:
+        if saved:
+            self.query_one("#menu-right-detail", Static).update("Skill settings saved.")
+        self._close_inline_panel()
+
+    def _usage_inline_finished(self, saved: bool | None) -> None:
+        if saved:
+            self.query_one("#menu-right-detail", Static).update("Usage configuration saved.")
+        self._close_inline_panel()
+
     async def _open_armory(self) -> None:
         self.armory_environment = await asyncio.to_thread(load_host_environment)
         self.armory_statuses.clear()
@@ -1373,7 +1430,10 @@ class MainMenuScreen(Screen):
             self.left_index = 1
             self.active_panel = "right"
             self._show_left_selection()
-            self.right_index = 4
+            self.right_index = next(
+                (index for index, menu_item in enumerate(self.right_items) if menu_item.get("action") == "armory"),
+                0,
+            )
             self._render_right_list()
             self.query_one("#menu-right-list", MenuList).focus()
 
@@ -1420,7 +1480,7 @@ class MainMenuScreen(Screen):
                 {"label": f"[{index}] {label}", "action": action, "detail": detail}
                 for index, ((label, detail), action) in enumerate(
                     zip(self.CONFIG_ITEMS, (
-                        "change_provider", "set_model", "mcp", "search_engines", "armory", "companions",
+                        "change_provider", "set_model", "mcp", "search_engines", "skills", "armory", "companions", "usage",
                     )),
                     start=1,
                 )
@@ -2083,6 +2143,9 @@ class MainMenuScreen(Screen):
 
     def _cancel_inline_flow(self) -> None:
         if not self.inline_flow:
+            return
+        if self.inline_flow in {"skills", "usage"}:
+            self._close_inline_panel()
             return
         self._hide_inline_inputs()
         self.pending_profile = None
